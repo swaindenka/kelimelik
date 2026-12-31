@@ -29,9 +29,15 @@ const TEPKILER = ['👏', '🔥', '😂', '😮', '😭', '❤️', '👍', '�
 let D = null;               // son sunucu durumu
 let saatFarki = 0;          // sunucu - istemci
 let benimId = oku('ka_oyuncu');
+let benimAnahtar = oku('ka_anahtar'); // odaya aynı oyuncu olarak dönmek için; sunucu yalnızca bize verir
+// Bu tarayıcının kimliği: sahibin çıkardığı oyuncu aynı odaya geri giremesin diye
+const cihaz = oku('ka_cihaz') || Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 10)).join('');
+kaydet('ka_cihaz', cihaz);
 let odaKodu = null;
+const susturulan = new Set(); // bu oturumda mesaj ve tepkileri gizlenen oyuncular
 let akisListesi = [];
 let sohbetListesi = [];
+let menuOyuncuImza = '';
 let oyuncuImza = '';        // oyuncu adları/renkleri değişince akış ve sohbet yeniden çizilir
 
 let lvKimlik = null;        // ekrandaki seviyenin kimliği
@@ -91,16 +97,20 @@ function gecmisiYukle(c) {
   sohbetCiz(true);
 }
 
+function kimlikAl(c) {
+  odaKodu = c.kod; benimId = c.oyuncuId; benimAnahtar = c.anahtar;
+  kaydet('ka_oda', c.kod); kaydet('ka_oyuncu', c.oyuncuId); kaydet('ka_anahtar', c.anahtar);
+}
+
 function katil(kod) {
   const isim = $('isim').value.trim();
   if (!isim) { $('girisHata').textContent = 'Önce bir isim yaz.'; $('isim').focus(); return; }
   kaydet('ka_isim', isim);
   const oncekiOda = oku('ka_oda');
   const oyuncuId = kod && oncekiOda === kod ? benimId : null;
-  socket.emit('katil', { kod, isim, oyuncuId }, (c) => {
+  socket.emit('katil', { kod, isim, cihaz, oyuncuId, anahtar: oyuncuId && benimAnahtar }, (c) => {
     if (c.hata) { $('girisHata').textContent = c.hata; Ses.cal('yanlis'); return; }
-    odaKodu = c.kod; benimId = c.oyuncuId;
-    kaydet('ka_oda', c.kod); kaydet('ka_oyuncu', c.oyuncuId);
+    kimlikAl(c);
     history.replaceState(null, '', '?oda=' + c.kod);
     gecmisiYukle(c);
   });
@@ -153,21 +163,26 @@ socket.on('connect', () => {
   $('baglanti').classList.add('gizli');
   if (!odaKodu) socket.emit('listeIzle');
   if (odaKodu) {
-    socket.emit('katil', { kod: odaKodu, isim: $('isim').value || oku('ka_isim'), oyuncuId: benimId }, (c) => {
+    socket.emit('katil', { kod: odaKodu, isim: $('isim').value || oku('ka_isim'), cihaz, oyuncuId: benimId, anahtar: benimAnahtar }, (c) => {
       if (c.hata) { odaKodu = null; ekranGoster('giris'); $('girisHata').textContent = 'Oda kapanmış: ' + c.hata; socket.emit('listeIzle'); }
-      else gecmisiYukle(c);
+      else { kimlikAl(c); gecmisiYukle(c); }
     });
   }
 });
 socket.on('disconnect', () => { if (odaKodu) $('baglanti').classList.remove('gizli'); });
+// Oda sahibi bizi çıkardı
+socket.on('cikarildin', () => { odadanAyril(false); $('girisHata').textContent = 'Oda sahibi seni odadan çıkardı.'; });
+// Aynı oyuncu başka bir sekmede açıldı: bu sekme girişe döner (kayıtlı kimlik diğer sekmenindir, silinmez)
+socket.on('baskaSekme', () => { odadanAyril(false, true); $('girisHata').textContent = 'Oyun başka bir sekmede açıldı.'; setTimeout(() => socket.connect(), 500); });
 
 // Odadan ayrıl: sunucuya bildir, yerel durumu sıfırla, giriş ekranına dön (sayfa yenilenmez)
-function odadanAyril() {
+function odadanAyril(haberVer = true, kimlikKalsin = false) {
   if (!odaKodu) return;
-  if (socket.connected) socket.emit('ayril');
+  if (haberVer && socket.connected) socket.emit('ayril');
   odaKodu = null;
   D = null;
-  kaydet('ka_oda', '');
+  susturulan.clear();
+  if (!kimlikKalsin) kaydet('ka_oda', '');
   history.replaceState(null, '', location.pathname);
   akisListesi = []; sohbetListesi = []; oyuncuImza = '';
   lvKimlik = null; oncekiCan = null; oncekiPuanlar = {}; sonPuanlarim = {};
@@ -352,6 +367,8 @@ socket.on('durum', (d) => {
   // Oyuncu adları/renkleri değiştiyse geçmiş listeleri yeniden çiz (animasyonsuz)
   const imza = d.oyuncular.map((p) => `${p.id}:${p.isim}:${p.renk}`).join('|');
   if (imza !== oyuncuImza) { oyuncuImza = imza; akisCiz(); sohbetCiz(); }
+  const menuImza = `${imza}|${d.sahip}|${d.oyuncular.filter((p) => p.ayrildi).length}`;
+  if (menuImza !== menuOyuncuImza) { menuOyuncuImza = menuImza; menuOyunculariCiz(); }
   if (d.durum === 'lobi') {
     lobiCiz(); ekranGoster('lobi');
     oncekiCan = null;
@@ -477,15 +494,55 @@ socket.on('sohbet', (k) => {
   sohbetListesi.push(k);
   if (sohbetListesi.length > 80) sohbetListesi.shift();
   sohbetEkleDom(k, k.id === benimId);
-  if (k.tur === 'sohbet' && k.id !== benimId) Ses.cal('sohbet');
+  if (k.tur === 'sohbet' && k.id !== benimId && !susturulan.has(k.id)) Ses.cal('sohbet');
   if (k.olay === 'katildi') Ses.cal('katildi');
 });
 
 socket.on('tepki', ({ id, e }) => {
-  if (!odaKodu) return;
+  if (!odaKodu || susturulan.has(id)) return;
   Efekt.emoji(e, ad(id), renk(id));
   Ses.cal('tepki');
 });
+
+// ---------- Oyuncu yönetimi: sustur (herkes, yalnızca kendisi için) ve çıkar (oda sahibi) ----------
+function oyuncuDugmeleri(p) {
+  const kap = document.createElement('span');
+  kap.className = 'oyuncu-dugme';
+  if (p.id === benimId) return kap;
+  const ekle = (yazi, baslik, fn) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = yazi; b.title = baslik; b.setAttribute('aria-label', baslik);
+    b.onclick = fn;
+    kap.appendChild(b);
+    return b;
+  };
+  const sessiz = susturulan.has(p.id);
+  ekle(sessiz ? '🔇' : '💬', sessiz ? `${p.isim}: susturmayı kaldır` : `${p.isim}: mesajlarını gizle`, () => {
+    if (!susturulan.delete(p.id)) susturulan.add(p.id);
+    sohbetCiz();
+    if (D?.durum === 'lobi') lobiCiz();
+    menuOyunculariCiz();
+  }).setAttribute('aria-pressed', sessiz);
+  if (sahibim()) {
+    ekle('✕', `${p.isim}: odadan çıkar`, () => {
+      if (confirm(`${p.isim} odadan çıkarılsın mı? Bu odaya bir daha giremez.`)) socket.emit('cikar', p.id);
+    }).className = 'cikar';
+  }
+  return kap;
+}
+function menuOyunculariCiz() {
+  const ul = $('menuOyuncular');
+  const digerleri = (D?.oyuncular || []).filter((p) => p.id !== benimId && !p.ayrildi);
+  ul.textContent = '';
+  ul.classList.toggle('gizli', !digerleri.length);
+  for (const p of digerleri) {
+    const li = document.createElement('li');
+    const nokta = document.createElement('span'); nokta.className = 'nokta'; nokta.style.background = p.renk;
+    const isim = document.createElement('span'); isim.className = 'ad'; isim.textContent = p.isim;
+    li.append(nokta, isim, oyuncuDugmeleri(p));
+    ul.appendChild(li);
+  }
+}
 
 // ---------- Lobi ----------
 function lobiCiz() {
@@ -499,6 +556,7 @@ function lobiCiz() {
     li.querySelector('.avatar').textContent = trBuyuk(p.isim[0] || '?');
     li.querySelector('.ad').textContent = p.isim + (p.id === benimId ? ' (sen)' : '');
     if (p.id === D.sahip) li.insertAdjacentHTML('beforeend', '<span class="rozet">👑 oda sahibi</span>');
+    li.appendChild(oyuncuDugmeleri(p));
     $('lobiOyuncular').appendChild(li);
   }
   $('oyuncuSayi').textContent = D.oyuncular.filter((p) => p.bagli).length;
@@ -1422,7 +1480,7 @@ function sohbetOgesi(k) {
   if (k.tur === 'sistem') { li.className = 'sistem'; li.textContent = k.metin; return li; }
   if (k.id === benimId) li.classList.add('ben');
   const ust = document.createElement('div'); ust.className = 'ust';
-  const isim = document.createElement('b'); isim.textContent = ad(k.id); isim.style.color = renk(k.id);
+  const isim = document.createElement('b'); isim.textContent = oyuncu(k.id)?.isim || k.isim || '?'; isim.style.color = oyuncu(k.id)?.renk || k.renk || '#888';
   const zaman = document.createElement('time'); zaman.textContent = saat(k.t);
   ust.append(isim, zaman);
   const m = document.createElement('div'); m.className = 'm'; m.textContent = k.metin;
@@ -1433,10 +1491,11 @@ function sohbetCiz(asagi = false) {
   const ul = $('sohbetListe');
   const altta = ul.scrollHeight - ul.scrollTop - ul.clientHeight < 50;
   ul.innerHTML = '';
-  for (const k of sohbetListesi) ul.appendChild(sohbetOgesi(k));
+  for (const k of sohbetListesi) if (!susturulan.has(k.id)) ul.appendChild(sohbetOgesi(k));
   if (asagi || altta) sohbetAsagi();
 }
 function sohbetEkleDom(k, asagi) {
+  if (susturulan.has(k.id)) return;
   const ul = $('sohbetListe');
   const altta = ul.scrollHeight - ul.scrollTop - ul.clientHeight < 50;
   const li = sohbetOgesi(k);
@@ -1907,6 +1966,7 @@ $('menuBtn').onclick = () => {
   $('sesDuzey').value = Ses.duzey;
   $('muzikAcik').checked = Ses.muzikAcik;
   $('muzikDuzey').value = Ses.muzikDuzey;
+  menuOyunculariCiz();
   $('menuKatman').classList.remove('gizli');
 };
 $('sesAcik').onchange = () => { Ses.acik = $('sesAcik').checked; sesIkonlari(); Ses.cal('tikla'); };
@@ -1933,8 +1993,8 @@ $('kuralKatman').addEventListener('click', (e) => { if (e.target === $('kuralKat
 $('menuKatman').addEventListener('click', (e) => { if (e.target === $('menuKatman')) $('menuKatman').classList.add('gizli'); });
 $('menuAtla').onclick = () => { socket.emit('atla'); $('menuKatman').classList.add('gizli'); };
 $('menuLobi').onclick = () => { socket.emit('lobi'); $('menuKatman').classList.add('gizli'); };
-$('menuCik').onclick = odadanAyril;
-$('lobiAyril').onclick = odadanAyril;
+$('menuCik').onclick = () => odadanAyril();
+$('lobiAyril').onclick = () => odadanAyril();
 
 // Son 10 saniye: yarı saydam büyük geri sayım (ses kapalıyken de süre fark edilsin)
 function sonSayac(n) {

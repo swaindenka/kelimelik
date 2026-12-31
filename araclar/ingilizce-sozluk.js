@@ -6,6 +6,7 @@
 // "tum": kabul edilen bütün kelimeler (bonus), "yaygin": tahtaya çıkabilen yaygın kelimeler + sıklıkları.
 const fs = require('fs');
 const path = require('path');
+const { kufurMu } = require('../kufur');
 
 const [enablePath, frekansPath, kotuPath] = process.argv.slice(2);
 if (!enablePath || !frekansPath || !kotuPath) {
@@ -32,7 +33,7 @@ let alinan = 0;
 for (const satir of satirlar(frekansPath)) {
   const [w, sayi] = satir.split(/\s+/);
   const f = Number(sayi);
-  if (!harfMi(w) || !tumSet.has(w) || kotu.has(w) || !(f > 0)) continue;
+  if (!harfMi(w) || !tumSet.has(w) || kotu.has(w) || kufurMu(w) || !(f > 0)) continue;
   if (w.length < MIN || w.length > MAX) continue;
   yaygin[w] = f;
   if (++alinan >= 12000) break; // en sık 12 bin kelime (liste sıklığa göre sıralı)

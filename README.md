@@ -28,6 +28,13 @@ Oda kurduktan sonra lobideki **Davet linkini kopyala** butonuyla linki paylaş. 
 
 **Açık odalar:** Giriş ekranında şu an açık olan odalar (kurucusu, oyuncu sayısı, lobide mi oyunda mı, dil ve zorluk) canlı olarak listelenir; birine dokunup doğrudan katılabilirsin. Yeni kurulan odalar varsayılan olarak listede görünür. Oda sahibi lobideki ayarlardan **🌍 Açık odalar listesinde görünsün** seçeneğini kapatırsa oda gizlenir ve yalnızca kod ya da davet linkiyle katılınır.
 
+**Oyuncu yönetimi:** Lobideki oyuncu listesinde ve oyundaki ☰ menüsünde herkesin yanında iki düğme vardır:
+
+- 💬 / 🔇 o oyuncunun mesajlarını ve tepkilerini yalnızca senin ekranında gizler.
+- ✕ (yalnızca oda sahibi) oyuncuyu odadan çıkarır; aynı tarayıcıdan ya da ağdan o odaya bir daha giremez. Aynı ağda başka bir oyuncu varsa yalnızca tarayıcı engellenir.
+
+İsim ve sohbetteki belirgin küfürler otomatik yıldızlanır (`kufur.js`). Filtre her yazımı yakalamaz.
+
 ## Oyun kuralları
 
 | Mekanik | Açıklama |
@@ -84,10 +91,10 @@ Oda sahibi lobide zorluğu seçer. Zorluk süreyi, puan hedefinin yüksekliğini
 | 🌪️ Fırtına | 5. seviyeden | Harfler 3,5 saniyede bir, yazarken bile karışır. Hedef %5 düşük, puan ×1.25 |
 | 📏 Uzun Kelime Turu | 6. seviyeden | En az harf sayısı bir fazla (kısa kelimeler yok), süre ×1.05, puan ×1.3 |
 | 🎲 Zar Turu | 7. seviyeden | Taş çarpanları 15 saniyede bir yeniden atılır (iki taşa ×2/×3); bulunmamış kelimelerin değeri değişir. Puan ×1.1 |
-
-Altın ve patron dışındaki seviyeler 3–5. seviyelerde %40, sonrasında %50 olasılıkla özel türdür; tür, o seviyede açık olanlar arasından rastgele seçilir ve aynı özel tür art arda gelmez.
 | 💰 Altın Tur | Her 5. seviye | Bütün puanlar ×2 |
 | 👑 Patron Seviyesi | Her 10. seviye | Bir harf fazla, süre ×1.2, hedef %12 yüksek, puan ×1.5. Geçilirse +1 can (can sayısı sınırına kadar) |
+
+Altın ve patron dışındaki seviyeler 3–5. seviyelerde %40, sonrasında %50 olasılıkla özel türdür; tür, o seviyede açık olanlar arasından rastgele seçilir ve aynı özel tür art arda gelmez.
 
 Çarpanlar birbiriyle çarpılır: örneğin Zor + Patron = puan ×1.875. Süre 5 saniyeye yuvarlanır.
 
@@ -99,7 +106,7 @@ Sesler ve müzik Web Audio ile tarayıcıda sentezlenir, ses dosyası yoktur. Ef
 - **Efektler:** Bulunan kelimenin puanı tahtadan takım puanına uçar, sayaç oraya doğru sayar. Kazandığın puana göre "para" şıngırtısı çalar. Büyük kelimede konfeti ve duyuru, hazine kelimede altın konfeti ve süre halkasına uçan "+8 sn", patrona her vuruşta sarsıntı ve hasar sayısı vardır. Seri büyüdükçe ünvan değişir (SERİ → HARİKA → SÜPER → MUHTEŞEM → EFSANE). Son 10 saniyede geri sayım sesi, kırmızı kenar nabzı ve kırmızıya dönen harf paneli vardır. Seviyeler arasında büyük 3-2-1 sayacı gösterilir. Seviye geçişinde konfeti yağmuru, oyun sonunda podyum ve kişisel özet gösterilir.
 - Duyurular sırayla gösterilir, üst üste binmez. Sistem "hareketi azalt" ayarındaysa animasyonlar kısılır.
 
-Oda sahibi lobide zorluğu, taban süreyi ve can sayısını ayarlar. Oyun sırasında ☰ menüsünden seviyeyi erken bitirebilir ya da lobiye dönebilir. Oda sahibi çıkarsa sahiplik bağlı olan başka birine geçer. Sayfayı yenileyen oyuncu puanını kaybetmeden aynı odaya döner.
+Oda sahibi lobide zorluğu, taban süreyi ve can sayısını ayarlar. Oyun sırasında ☰ menüsünden seviyeyi erken bitirebilir ya da lobiye dönebilir. Oda sahibi ayrılırsa sahiplik bağlı olan başka birine geçer; yalnızca bağlantısı koptuysa 30 saniye beklenir. Sayfayı yenileyen oyuncu puanını kaybetmeden aynı odaya döner. Bağlantısı kopan ve 1 dakika dönmeyen oyuncu lobiden silinir (oyunda puanı varsa oyun bitene kadar listede kalır). Odada bağlı kimse kalmazsa oyun durur, biri dönünce kaldığı yerden devam eder; 15 dakika dönen olmazsa oda kapanır.
 
 ## Sözlük
 
@@ -115,6 +122,8 @@ Oda sahibi lobide zorluğu, taban süreyi ve can sayısını ayarlar. Oyun sıra
 ```
 server.js        Express + Socket.io sunucusu, odalar, seviye akışı, puanlama
 game.js          Sözlük, seviye üretimi, tahmin kontrolü
+kufur.js         İsim ve sohbet için küfür filtresi
+test/            Otomatik testler (npm test)
 public/          Arayüz (index.html, style.css, client.js, ses.js, efekt.js)
 data/sozluk.json    Türkçe kelime listesi
 data/sozluk-en.json İngilizce kelime listesi (araclar/ingilizce-sozluk.js ile üretilir)
@@ -125,3 +134,15 @@ OpenSubtitles sıklık listesi `en_50k.txt` (github.com/hermitdave/FrequencyWord
 gereken kelimeler listesi (github.com/LDNOOBW) indirilip `node araclar/ingilizce-sozluk.js <enable1.txt> <en_50k.txt> <kotu-kelimeler.txt>` çalıştırılır.
 
 Test için belirli bir seviyeden başlatma: `BASLANGIC_SEVIYE=10 npm start`.
+
+## Testler ve ayarlar
+
+`npm test` oyun mantığını ve gerçek soketlerle sunucuyu dener. GitHub'da her PR'da da çalışır.
+
+| Ortam değişkeni | Varsayılan | Ne yapar |
+|---|---|---|
+| `PORT` | 3000 | Sunucunun portu |
+| `TOPLAM_ODA` | 1000 | Sunucudaki en fazla oda |
+| `IP_ODA` | 30 | Bir IP adresinin 10 dakikada açabileceği oda |
+| `SAHIP_BEKLEME` | 30000 | Bağlantısı kopan sahibin bekleneceği süre (ms) |
+| `KOPUK_SILME` | 60000 | Kopan oyuncunun yerinin tutulacağı süre (ms) |

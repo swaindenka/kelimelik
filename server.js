@@ -1,9 +1,12 @@
 // Kelime Avı — çok oyunculu sunucu (Express + Socket.io)
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const express = require('express');
+const compression = require('compression');
 const { Server } = require('socket.io');
 const { seviyeUret, seviyeTuru, tahminKontrol, kelimePuani, yildiz, esikler, harfDegeri, kalabalikCarpani, zarAt, buzluKelime, ZAR_ARALIK, DILLER, HAZINE_CARPAN, ZORLUKLAR, TURLER } = require('./game');
+const { sansurle, temizMi } = require('./kufur');
 
 const PORT = process.env.PORT || 3000;
 const SONUC_SURESI = 16000;  // seviye sonu ekranı (ms) — tahtaya bakmaya zaman kalsın; herkes hazırsa erken başlar
@@ -26,10 +29,22 @@ const ZINCIR_CARPAN = 2;     // zincir turunda zincir harfiyle başlayan kelimen
 const TEPKILER = ['👏', '🔥', '😂', '😮', '😭', '❤️', '👍', '🎉'];
 const RENKLER = ['#ff6b6b', '#4dabf7', '#51cf66', '#fcc419', '#cc5de8', '#ff922b', '#20c997', '#f06595', '#94d82d', '#748ffc', '#e599f7', '#66d9e8'];
 
+// Ortam değişkeniyle değiştirilebilen sınırlar (testler kısa süre kullanır)
+const ortam = (ad, varsayilan) => Number(process.env[ad]) || varsayilan;
+const ODA_SINIRI = 30;                                    // odadaki en fazla kişi
+const TOPLAM_ODA = ortam('TOPLAM_ODA', 1000);             // sunucudaki en fazla oda
+const IP_ODA = ortam('IP_ODA', 30);                       // bir IP'nin 10 dakikada açabileceği oda
+const SAHIP_BEKLEME = ortam('SAHIP_BEKLEME', 30000);      // bağlantısı kopan sahip bu kadar beklenir (ms)
+const KOPUK_SILME = ortam('KOPUK_SILME', 60000);          // kopan oyuncunun yeri bu kadar tutulur (ms)
+const SUPURME = ortam('SUPURME', 10000);                  // kopuk oyuncu ve boş oda temizliği aralığı (ms)
+const BOS_ODA_SILME = 15 * 60 * 1000;                     // boş oda bu kadar sonra silinir
+
 const app = express();
+app.disable('x-powered-by');
+app.use(compression());
 app.use(express.static(path.join(__dirname, 'public')));
 const server = http.createServer(app);
-const io = new Server(server);
+const io = new Server(server, { maxHttpBufferSize: 16 * 1024 }); // istemci mesajları birkaç yüz baytı geçmez
 
 const odalar = new Map();
 
@@ -41,8 +56,13 @@ function odaKoduUret() {
   return kod;
 }
 
+// İstemciden gelen değer metin değilse boş sayılır (nesne gönderip sunucuyu düşürmek mümkün olmasın)
+const metinAl = (v, enFazla) => (typeof v === 'string' ? v.slice(0, enFazla) : '');
+
 function isimTemizle(s) {
-  return String(s || '').replace(/[<>]/g, '').trim().slice(0, 16) || 'Oyuncu';
+  // Görünmez / yön değiştiren karakterler de atılır (başkasının adını taklit etmesin, satırı bozmasın)
+  const isim = [...metinAl(s, 100).replace(/[<>\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim()].slice(0, 16).join('').trim();
+  return isim && temizMi(isim) ? isim : 'Oyuncu';
 }
 
 function yeniOda(sahipId) {
@@ -62,7 +82,9 @@ function yeniOda(sahipId) {
     bitis: 0,
     akis: [],
     sohbet: [],
-    zamanlayicilar: [],
+    zamanlayicilar: new Set(), // { calis, ne, id } — bkz. kur()
+    durakladi: 0, // odada bağlı kimse kalmayınca oyunun durduğu an
+    engel: { cihaz: new Set(), ip: new Set() }, // sahibin çıkardığı oyuncular
     sonSonuc: null,
     bosSince: 0,
   };
@@ -70,9 +92,56 @@ function yeniOda(sahipId) {
   return oda;
 }
 
+// Odaya bağlı zamanlayıcı. setTimeout'tan farkı: oda duraklayınca durur, devam edince kaldığı yerden sayar.
+function kur(oda, fn, ms) {
+  const z = { ne: Date.now() + ms };
+  z.calis = () => { oda.zamanlayicilar.delete(z); fn(); };
+  z.id = setTimeout(z.calis, ms);
+  oda.zamanlayicilar.add(z);
+  return z;
+}
+function iptal(oda, z) {
+  if (!z) return;
+  clearTimeout(z.id);
+  oda.zamanlayicilar.delete(z);
+}
 function zamanlayiciTemizle(oda) {
-  oda.zamanlayicilar.forEach(clearTimeout);
-  oda.zamanlayicilar = [];
+  for (const z of oda.zamanlayicilar) clearTimeout(z.id);
+  oda.zamanlayicilar.clear();
+  oda.durakladi = 0;
+}
+
+const bagliVar = (oda) => [...oda.oyuncular.values()].some((p) => p.bagli);
+
+// Bağlı kimse kalmadıysa oyunu durdur (bağlantı kopması can götürmesin)
+function bosKontrol(oda) {
+  if (bagliVar(oda)) return;
+  oda.bosSince ||= Date.now();
+  if (oda.durakladi || !oda.zamanlayicilar.size) return;
+  oda.durakladi = Date.now();
+  for (const z of oda.zamanlayicilar) clearTimeout(z.id);
+}
+// Biri dönünce bütün süreler duraklama kadar ötelenir
+function devamEt(oda) {
+  oda.bosSince = 0;
+  if (!oda.durakladi) return;
+  const gecen = Date.now() - oda.durakladi;
+  oda.durakladi = 0;
+  oda.bitis += gecen;
+  if (oda.lv?.bombaBitis) oda.lv.bombaBitis += gecen;
+  if (oda.lv?.zarSonraki) oda.lv.zarSonraki += gecen;
+  for (const z of oda.zamanlayicilar) {
+    z.ne += gecen;
+    z.id = setTimeout(z.calis, Math.max(0, z.ne - Date.now()));
+  }
+  if (gecen > 3000) akisEkle(oda, { tur: 'sistem', metin: '⏸ Kimse bağlı değilken oyun durdu, kaldığı yerden devam ediyor' });
+}
+
+function odaSil(oda) {
+  zamanlayiciTemizle(oda);
+  clearTimeout(oda.sahipZ);
+  odalar.delete(oda.kod);
+  listeDegisti();
 }
 
 // Oyun olayları (bulunan kelimeler, sistem mesajları)
@@ -96,7 +165,7 @@ function genelDurum(oda) {
   const lv = oda.lv;
   const oyuncular = [...oda.oyuncular.values()].map((p) => ({
     id: p.id, isim: p.isim, renk: p.renk, puan: p.puan, seviyePuan: p.seviyePuan,
-    seviyeKelime: p.seviyeKelime || 0, bagli: p.bagli,
+    seviyeKelime: p.seviyeKelime || 0, bagli: p.bagli, ayrildi: !!p.ayrildi,
     // Oyun boyu kişisel istatistik (oyun sonu özeti için)
     kelime: p.oyunKelime || 0, enIyi: p.enIyi || null, enSeri: p.enSeri || 0,
   }));
@@ -189,9 +258,8 @@ function yayinla(oda) {
 
 // Seviye bitiş zamanlayıcısını (yeniden) kur — hazine kelime süreyi uzatabildiği için ayrı tutulur
 function bitisKur(oda) {
-  clearTimeout(oda.bitisZ);
-  oda.bitisZ = setTimeout(() => seviyeBitir(oda, 'sure'), Math.max(0, oda.bitis - Date.now()));
-  oda.zamanlayicilar.push(oda.bitisZ);
+  iptal(oda, oda.bitisZ);
+  oda.bitisZ = kur(oda, () => seviyeBitir(oda, 'sure'), Math.max(0, oda.bitis - Date.now()));
 }
 
 // Seviye başında bağlı (ayrılmamış) oyuncu sayısı — kalabalık dengesi buna göre
@@ -231,7 +299,7 @@ function bombaKur(oda, fitil) {
   const no = (lv.bombaNo || 0) + 1;
   lv.bombaNo = no;
   lv.bombaBitis = Date.now() + fitil;
-  oda.zamanlayicilar.push(setTimeout(() => bombaPatlat(oda, no), fitil));
+  kur(oda, () => bombaPatlat(oda, no), fitil);
 }
 
 // Bomba harfini içeren, en az lv.bombaMin harfli bir kelime bulununca bomba imha edilir; bulan ek puan alır.
@@ -312,13 +380,13 @@ function gorevIlerlet(oda, oyuncu, o, takimaEkle) {
 // Zar turu: her ZAR_ARALIK'ta taş çarpanları yeniden atılır
 function zarDongusu(oda, lv) {
   lv.zarSonraki = Date.now() + ZAR_ARALIK;
-  oda.zamanlayicilar.push(setTimeout(() => {
+  kur(oda, () => {
     if (oda.durum !== 'oyun' || oda.lv !== lv) return;
     zarAt(lv);
     akisEkle(oda, { tur: 'sistem', olay: 'zar', metin: `🎲 Zar atıldı: ${lv.harfler.filter((h) => h.carpan > 1).map((h) => `${h.ch.toLocaleUpperCase(lv.dil === 'en' ? 'en' : 'tr')} ×${h.carpan}`).join(', ')}` });
     zarDongusu(oda, lv);
     yayinla(oda);
-  }, ZAR_ARALIK));
+  }, ZAR_ARALIK);
 }
 
 function sureUzat(oda, ms) {
@@ -349,18 +417,18 @@ function seviyeBaslat(oda) {
     p.seviyePuan = 0; p.seviyeKelime = 0; p.seri = 0; p.sonBulma = 0; p.seviyeSeri = 0;
   }
   if (oda.lv.harfler.some((h) => h.gizli)) {
-    oda.zamanlayicilar.push(setTimeout(() => {
+    kur(oda, () => {
       oda.lv.gizliAcik = true;
       akisEkle(oda, { tur: 'sistem', olay: 'gizli', metin: 'Gizli harf açıldı!' });
       yayinla(oda);
-    }, sure * 0.4));
+    }, sure * 0.4);
   }
   if (oda.lv.harfler.some((h) => h.sahte)) {
-    oda.zamanlayicilar.push(setTimeout(() => {
+    kur(oda, () => {
       oda.lv.sahteAcik = true;
       akisEkle(oda, { tur: 'sistem', olay: 'sahte', metin: 'Sahte harf ortaya çıktı!' });
       yayinla(oda);
-    }, sure * 0.6));
+    }, sure * 0.6);
   }
   if (oda.lv.tur === 'zar') zarDongusu(oda, oda.lv);
   bitisKur(oda);
@@ -451,7 +519,7 @@ function seviyeBitir(oda, neden = 'sure') {
   });
   yayinla(oda);
   if (!oda.sonSonuc.oyunBitti) {
-    oda.zamanlayicilar.push(setTimeout(() => seviyeBaslat(oda), SONUC_SURESI));
+    kur(oda, () => seviyeBaslat(oda), SONUC_SURESI);
   }
 }
 
@@ -512,9 +580,19 @@ function hazirKontrol(oda) {
   else yayinla(oda);
 }
 
-function sahipAktar(oda) {
+// Sahip odadan ayrıldıysa hemen, yalnızca bağlantısı koptuysa SAHIP_BEKLEME kadar bekleyip sahipliği aktarır
+// (sayfayı yenileyen sahip tacını kaybetmesin)
+function sahipKontrol(oda) {
+  clearTimeout(oda.sahipZ);
   const sahip = oda.oyuncular.get(oda.sahip);
-  if (sahip && sahip.bagli) return;
+  if (sahip?.bagli) return;
+  if (sahip && !sahip.ayrildi) {
+    const kalan = SAHIP_BEKLEME - (Date.now() - sahip.kopma);
+    if (kalan > 0) {
+      oda.sahipZ = setTimeout(() => { sahipKontrol(oda); yayinla(oda); }, kalan);
+      return;
+    }
+  }
   const yeni = [...oda.oyuncular.values()].find((p) => p.bagli);
   if (yeni) {
     oda.sahip = yeni.id;
@@ -522,16 +600,43 @@ function sahipAktar(oda) {
   }
 }
 
+// Oyuncunun skor tablosunda ya da tahtada izi var mı (varsa oyun bitene kadar listede kalır)
+function iziVar(oda, p) {
+  const lv = oda.lv;
+  return !!(p.puan || p.seviyePuan || p.oyunKelime
+    || lv?.tahta.some((s) => s.bulan === p.id) || lv?.bonus.some((b) => b.bulan === p.id));
+}
+
+// Odada yer tutanlar: bağlı olanlar ve bağlantısı yeni kopanlar
+const yerTutan = (oda) => [...oda.oyuncular.values()]
+  .filter((p) => p.bagli || (!p.ayrildi && Date.now() - p.kopma < KOPUK_SILME)).length;
+
+// Oyuncuyu odadan çıkarır (kendi ayrıldı ya da sahip çıkardı)
+function oyuncuAyir(oda, p, metin) {
+  if (oda.durum === 'lobi' || !iziVar(oda, p)) oda.oyuncular.delete(p.id);
+  p.bagli = false;
+  p.ayrildi = true;
+  p.socketId = null;
+  p.anahtar = null;
+  // Odada kimse kalmadıysa odayı hemen kapat
+  if (![...oda.oyuncular.values()].some((x) => !x.ayrildi)) return odaSil(oda);
+  sohbetEkle(oda, { tur: 'sistem', olay: 'ayrildi', metin });
+  sahipKontrol(oda);
+  bosKontrol(oda);
+  oda.hazir.delete(p.id);
+  if (oda.durum === 'sonuc' && oda.hazir.size) return hazirKontrol(oda);
+  yayinla(oda);
+}
+
 // ---------- Açık oda listesi ----------
 // Giriş ekranındaki istemciler 'liste' odasına katılır; değişiklikler en çok saniyede bir yayınlanır
 const LISTE = 'liste';
-const ODA_SINIRI = 30;
 function acikOdalar() {
   const liste = [];
   for (const oda of odalar.values()) {
     if (!oda.ayar.acik) continue;
     const bagli = [...oda.oyuncular.values()].filter((p) => p.bagli).length;
-    if (!bagli || oda.oyuncular.size >= ODA_SINIRI) continue;
+    if (!bagli || yerTutan(oda) >= ODA_SINIRI) continue;
     liste.push({
       kod: oda.kod,
       sahip: oda.oyuncular.get(oda.sahip)?.isim || '?',
@@ -573,94 +678,168 @@ function sinirlayici(adet, pencere) {
   };
 }
 
+// İstemcinin adresi. Sunucu bir vekilin (Render, cloudflared, ngrok) arkasındaysa bağlantı özel ağdan gelir ve
+// asıl adres X-Forwarded-For'dadır; doğrudan internetten gelen bağlantıda bu başlığa güvenilmez.
+const OZEL_AG = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|f[cd])/i;
+function ipBul(socket) {
+  const adres = String(socket.handshake.address || '').replace(/^::ffff:/, '');
+  const ileten = String(socket.handshake.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return OZEL_AG.test(adres) && ileten ? ileten : adres;
+}
+const ipSinirlari = new Map(); // ip → { izin, son }
+function odaAcabilir(ip) {
+  let k = ipSinirlari.get(ip);
+  if (!k) ipSinirlari.set(ip, k = { izin: sinirlayici(IP_ODA, 10 * 60 * 1000) });
+  k.son = Date.now();
+  if (!k.izin()) return false;
+  if (odalar.size >= TOPLAM_ODA) for (const o of odalar.values()) if (o.bosSince) odaSil(o); // önce boş odalar feda edilir
+  return odalar.size < TOPLAM_ODA;
+}
+
 io.on('connection', (socket) => {
   let oda = null;
   let oyuncu = null;
+  const ip = ipBul(socket);
+  const katilSiniri = sinirlayici(10, 10000);
   const tahminSiniri = sinirlayici(15, 3000);
   const sohbetSiniri = sinirlayici(6, 5000);
   const tepkiSiniri = sinirlayici(4, 2000);
 
+  // Bir olaydaki hata yalnızca o olayı düşürür, sunucuyu (ve bütün odaları) değil
+  const dinle = (olay, fn) => socket.on(olay, (...veri) => {
+    try { fn(...veri); } catch (e) { console.error(`'${olay}' işlenemedi:`, e); }
+  });
+  // Sahip bu oyuncuyu çıkarınca ya da soket başka odaya geçince odayla bağı koparır
+  const birak = () => {
+    if (oda) socket.leave(oda.kod);
+    oda = null;
+    oyuncu = null;
+  };
+  socket.data.birak = birak;
+
+  const sohbetYaz = (metin, enFazla) => {
+    const txt = metin.replace(/[\p{Cc}\s]+/gu, ' ').trim().slice(0, enFazla);
+    if (txt) sohbetEkle(oda, { tur: 'sohbet', id: oyuncu.id, isim: oyuncu.isim, renk: oyuncu.renk, metin: sansurle(txt) });
+  };
+
   // Giriş ekranı: açık odaları izle / izlemeyi bırak
-  socket.on('listeIzle', () => {
+  dinle('listeIzle', () => {
     if (oda) return;
     socket.join(LISTE);
     socket.emit('odaListesi', acikOdalar());
   });
-  socket.on('listeBirak', () => socket.leave(LISTE));
+  dinle('listeBirak', () => socket.leave(LISTE));
 
-  socket.on('katil', ({ kod, isim, oyuncuId } = {}, cevap) => {
+  // oyuncuId herkese görünür; odaya aynı oyuncu olarak dönmek için yalnızca sahibine verilen `anahtar` da gerekir
+  dinle('katil', (veri, cevap) => {
     if (typeof cevap !== 'function') return;
-    isim = isimTemizle(isim);
+    if (!katilSiniri()) return cevap({ hata: 'Çok hızlı denedin, birkaç saniye bekle.' });
+    const v = veri && typeof veri === 'object' ? veri : {};
+    const isim = isimTemizle(v.isim);
+    const cihaz = metinAl(v.cihaz, 64);
+    const kod = metinAl(v.kod, 8).toUpperCase().trim();
+    let hedef;
+    let donen = null; // odaya geri dönen, zaten kayıtlı oyuncu
     if (kod) {
-      oda = odalar.get(String(kod).toUpperCase().trim());
-      if (!oda) return cevap({ hata: 'Böyle bir oda bulunamadı.' });
-    } else {
-      oda = yeniOda(null);
+      hedef = odalar.get(kod);
+      if (!hedef) return cevap({ hata: 'Böyle bir oda bulunamadı.' });
+      if ((cihaz && hedef.engel.cihaz.has(cihaz)) || hedef.engel.ip.has(ip)) return cevap({ hata: 'Bu odadan çıkarıldın.' });
+      if (hedef === oda) donen = oyuncu;
+      else {
+        const p = hedef.oyuncular.get(metinAl(v.oyuncuId, 64));
+        const anahtar = metinAl(v.anahtar, 64);
+        if (p?.anahtar && p.anahtar === anahtar) donen = p;
+      }
+      if (!donen && yerTutan(hedef) >= ODA_SINIRI) return cevap({ hata: `Oda dolu (en fazla ${ODA_SINIRI} kişi).` });
+    } else if (!odaAcabilir(ip)) {
+      return cevap({ hata: 'Şu an yeni oda açılamıyor, biraz sonra tekrar dene.' });
     }
-    oyuncu = oyuncuId && oda.oyuncular.get(oyuncuId);
-    if (oyuncu) {
+    // Bir bağlantı aynı anda tek odada olur
+    if (oda && oda !== hedef) {
+      const [o, p] = [oda, oyuncu];
+      birak();
+      oyuncuAyir(o, p, `${p.isim} odadan ayrıldı`);
+    }
+    oda = hedef || yeniOda(null);
+    if (donen) {
+      oyuncu = donen;
       oyuncu.isim = isim;
-      if (oyuncu.socketId && oyuncu.socketId !== socket.id) io.sockets.sockets.get(oyuncu.socketId)?.disconnect(true);
+      const eski = oyuncu.socketId !== socket.id && io.sockets.sockets.get(oyuncu.socketId);
+      oyuncu.socketId = socket.id; // önce devral: eski soketin kopması oyuncuyu çevrimdışı saydırmasın
+      if (eski) { eski.emit('baskaSekme'); eski.disconnect(true); }
     } else {
-      if (oda.oyuncular.size >= ODA_SINIRI) return cevap({ hata: `Oda dolu (en fazla ${ODA_SINIRI} kişi).` });
-      const id = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
-      oyuncu = { id, isim, renk: RENKLER[oda.oyuncular.size % RENKLER.length], puan: 0, seviyePuan: 0, seviyeKelime: 0, seri: 0, sonBulma: 0 };
+      const id = crypto.randomBytes(8).toString('hex');
+      const kullanilan = new Set([...oda.oyuncular.values()].map((p) => p.renk));
+      const renk = RENKLER.find((r) => !kullanilan.has(r)) || RENKLER[oda.oyuncular.size % RENKLER.length];
+      oyuncu = { id, anahtar: crypto.randomBytes(16).toString('hex'), isim, renk, puan: 0, seviyePuan: 0, seviyeKelime: 0, seri: 0, sonBulma: 0, socketId: socket.id };
       oda.oyuncular.set(id, oyuncu);
       sohbetEkle(oda, { tur: 'sistem', olay: 'katildi', metin: `${isim} odaya katıldı` });
     }
     oyuncu.bagli = true;
-    oyuncu.ayrildi = false;
-    oyuncu.socketId = socket.id;
-    oda.bosSince = 0;
+    oyuncu.ip = ip;
+    oyuncu.cihaz = cihaz;
     if (!oda.sahip) oda.sahip = oyuncu.id;
-    sahipAktar(oda);
+    devamEt(oda);
+    sahipKontrol(oda);
     socket.leave(LISTE);
     socket.join(oda.kod);
-    cevap({ ok: true, kod: oda.kod, oyuncuId: oyuncu.id, akis: oda.akis, sohbet: oda.sohbet });
+    cevap({ ok: true, kod: oda.kod, oyuncuId: oyuncu.id, anahtar: oyuncu.anahtar, akis: oda.akis, sohbet: oda.sohbet });
     yayinla(oda);
   });
 
   const sahipMi = () => oda && oyuncu && oda.sahip === oyuncu.id;
 
-  socket.on('ayar', (a) => {
+  dinle('ayar', (veri) => {
     if (!sahipMi()) return;
+    const a = veri && typeof veri === 'object' ? veri : {};
+    const secenek = (nesne, v) => typeof v === 'string' && Object.hasOwn(nesne, v);
     // Listede görünme ayarı her an değiştirilebilir
-    if (typeof a?.acik === 'boolean') oda.ayar.acik = a.acik;
+    if (typeof a.acik === 'boolean') oda.ayar.acik = a.acik;
     if (oda.durum === 'oyun') return yayinla(oda);
-    const sure = Number(a?.sure);
-    const can = Number(a?.can);
-    if ([60, 80, 100, 120, 150, 180].includes(sure)) oda.ayar.sure = sure;
-    if ([0, 1, 3, 5].includes(can)) oda.ayar.can = can;
-    if (a && Object.hasOwn(ZORLUKLAR, a.zorluk)) oda.ayar.zorluk = a.zorluk;
-    if (a && ['yildiz', 'tek'].includes(a.ilerleme)) oda.ayar.ilerleme = a.ilerleme;
+    if ([60, 80, 100, 120, 150, 180].includes(a.sure)) oda.ayar.sure = a.sure;
+    if ([0, 1, 3, 5].includes(a.can)) oda.ayar.can = a.can;
+    if (secenek(ZORLUKLAR, a.zorluk)) oda.ayar.zorluk = a.zorluk;
+    if (['yildiz', 'tek'].includes(a.ilerleme)) oda.ayar.ilerleme = a.ilerleme;
     // Dil yalnızca oyun dışındayken değişir (seviyeler arasında değişip oyunun ortasında dil değişmesin)
-    if (a && Object.hasOwn(DILLER, a.dil) && (oda.durum === 'lobi' || oda.durum === 'bitti')) oda.ayar.dil = a.dil;
+    if (secenek(DILLER, a.dil) && (oda.durum === 'lobi' || oda.durum === 'bitti')) oda.ayar.dil = a.dil;
     yayinla(oda);
   });
 
+  // Sahip bir oyuncuyu çıkarır; aynı tarayıcıdan bu odaya bir daha giremez
+  dinle('cikar', (id) => {
+    if (!sahipMi()) return;
+    const p = oda.oyuncular.get(metinAl(id, 64));
+    if (!p || p === oyuncu || p.ayrildi) return;
+    if (p.cihaz) oda.engel.cihaz.add(p.cihaz);
+    // Aynı ağdan (ev, okul) bağlı başkası varsa IP engellenmez, yoksa o da odaya giremez olur
+    if (p.ip && ![...oda.oyuncular.values()].some((x) => x !== p && !x.ayrildi && x.ip === p.ip)) oda.engel.ip.add(p.ip);
+    const hedef = io.sockets.sockets.get(p.socketId);
+    if (hedef) { hedef.data.birak(); hedef.emit('cikarildin'); }
+    oyuncuAyir(oda, p, `${p.isim} odadan çıkarıldı`);
+  });
+
   // Oyun yalnızca lobiden ya da oyun bittikten sonra başlatılabilir (oyun ortasında sıfırlanmasın)
-  socket.on('baslat', () => { if (sahipMi() && (oda.durum === 'lobi' || oda.durum === 'bitti')) oyunuBaslat(oda); });
-  socket.on('lobi', () => { if (sahipMi()) lobiyeDon(oda); });
-  socket.on('atla', () => { if (sahipMi() && oda.durum === 'oyun') seviyeBitir(oda, 'atla'); });
+  dinle('baslat', () => { if (sahipMi() && (oda.durum === 'lobi' || oda.durum === 'bitti')) oyunuBaslat(oda); });
+  dinle('lobi', () => { if (sahipMi()) lobiyeDon(oda); });
+  dinle('atla', () => { if (sahipMi() && oda.durum === 'oyun') seviyeBitir(oda, 'atla'); });
   // Seviye arası: bağlı herkes "hazırım" derse sonraki seviye beklemeden başlar
-  socket.on('hazir', () => {
+  dinle('hazir', () => {
     if (!oda || !oyuncu || oda.durum !== 'sonuc') return;
     oda.hazir.add(oyuncu.id);
     hazirKontrol(oda);
   });
 
-  socket.on('sohbet', (metin) => {
+  dinle('sohbet', (metin) => {
     if (!oda || !oyuncu || !sohbetSiniri()) return;
-    const txt = String(metin || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-    if (txt) sohbetEkle(oda, { tur: 'sohbet', id: oyuncu.id, metin: txt });
+    sohbetYaz(metinAl(metin, 1000), 200);
   });
 
-  socket.on('tepki', (e) => {
+  dinle('tepki', (e) => {
     if (!oda || !oyuncu || !TEPKILER.includes(e) || !tepkiSiniri()) return;
     io.to(oda.kod).emit('tepki', { id: oyuncu.id, e });
   });
 
-  socket.on('ipucu', (cevap) => {
+  dinle('ipucu', (cevap) => {
     if (typeof cevap !== 'function') return;
     if (!oda || !oyuncu || oda.durum !== 'oyun' || !oda.lv) return cevap({ hata: 'Şu an ipucu alınamaz.' });
     const lv = oda.lv;
@@ -684,16 +863,16 @@ io.on('connection', (socket) => {
     yayinla(oda);
   });
 
-  socket.on('tahmin', (metin, cevap) => {
+  dinle('tahmin', (metin, cevap) => {
     if (!oda || !oyuncu || typeof cevap !== 'function') return;
-    metin = String(metin || '').slice(0, 120);
+    metin = metinAl(metin, 120);
     if (!tahminSiniri()) return cevap({ tur: 'yavas' });
     const simdi = Date.now();
 
     // Boşluk içeren ya da / ile başlayan mesajlar sohbet sayılır
     if (/\s/.test(metin.trim()) || metin.startsWith('/') || oda.durum !== 'oyun') {
-      const txt = metin.replace(/^\//, '').trim().slice(0, 100);
-      if (txt) sohbetEkle(oda, { tur: 'sohbet', id: oyuncu.id, metin: txt });
+      if (!sohbetSiniri()) return cevap({ tur: 'yavas' });
+      sohbetYaz(metin.replace(/^\//, ''), 100);
       return cevap({ tur: 'sohbet' });
     }
 
@@ -772,54 +951,46 @@ io.on('connection', (socket) => {
   });
 
   // Oyuncu odadan kendi isteğiyle ayrılır (sayfayı yenilemeden giriş ekranına döner)
-  socket.on('ayril', (cevap) => {
+  dinle('ayril', (cevap) => {
     const ack = typeof cevap === 'function' ? cevap : () => {};
     if (!oda || !oyuncu) return ack({ ok: true });
-    const o = oda;
-    const p = oyuncu;
-    oda = null;
-    oyuncu = null;
-    socket.leave(o.kod);
-    if (p.socketId !== socket.id) return ack({ ok: true }); // başka bir sekme devralmış
-    if (o.durum === 'lobi') o.oyuncular.delete(p.id);
-    else { p.bagli = false; p.ayrildi = true; p.socketId = null; }
+    const [o, p] = [oda, oyuncu];
+    birak();
+    if (p.socketId === socket.id) oyuncuAyir(o, p, `${p.isim} odadan ayrıldı`); // değilse başka bir sekme devralmış
     ack({ ok: true });
-    if (![...o.oyuncular.values()].some((x) => !x.ayrildi)) {
-      // Odada kimse kalmadı: odayı hemen kapat
-      zamanlayiciTemizle(o);
-      odalar.delete(o.kod);
-      listeDegisti();
-      return;
-    }
-    sohbetEkle(o, { tur: 'sistem', olay: 'ayrildi', metin: `${p.isim} odadan ayrıldı` });
-    sahipAktar(o);
-    if (![...o.oyuncular.values()].some((x) => x.bagli)) o.bosSince = Date.now();
-    o.hazir.delete(p.id);
-    if (o.durum === 'sonuc' && o.hazir.size) return hazirKontrol(o);
-    yayinla(o);
   });
 
-  socket.on('disconnect', () => {
+  dinle('disconnect', () => {
     if (!oda || !oyuncu || oyuncu.socketId !== socket.id) return;
     oyuncu.bagli = false;
-    sahipAktar(oda);
-    if (![...oda.oyuncular.values()].some((p) => p.bagli)) oda.bosSince = Date.now();
+    oyuncu.kopma = Date.now();
+    sahipKontrol(oda);
+    bosKontrol(oda);
     if (oda.durum === 'sonuc' && oda.hazir.size) return hazirKontrol(oda);
     yayinla(oda);
   });
 });
 
-// Boş kalan odaları 15 dakika sonra sil
+// Düzenli temizlik: uzun süredir boş odalar ve geri dönmeyen kopuk oyuncular
 setInterval(() => {
-  for (const [kod, oda] of odalar) {
-    if (oda.bosSince && Date.now() - oda.bosSince > 15 * 60 * 1000) {
-      zamanlayiciTemizle(oda);
-      odalar.delete(kod);
-      listeDegisti();
+  const simdi = Date.now();
+  for (const oda of odalar.values()) {
+    if (oda.bosSince) {
+      // Boş odada kimse silinmez: tek başına oynayan geri dönünce yerini bulsun
+      if (simdi - oda.bosSince > BOS_ODA_SILME) odaSil(oda);
+      continue;
     }
+    let silinen = 0;
+    for (const p of oda.oyuncular.values()) {
+      if (p.bagli || p.id === oda.sahip || simdi - p.kopma < KOPUK_SILME || (oda.durum !== 'lobi' && iziVar(oda, p))) continue;
+      oda.oyuncular.delete(p.id);
+      silinen++;
+    }
+    if (silinen) yayinla(oda);
   }
-}, 60 * 1000);
+  for (const [ip, k] of ipSinirlari) if (simdi - k.son > 10 * 60 * 1000) ipSinirlari.delete(ip);
+}, SUPURME);
 
-server.listen(PORT, () => console.log(`Kelime Avı çalışıyor: http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Kelime Avı çalışıyor: http://localhost:${server.address().port}`));
 
 module.exports = { io, odalar }; // testler için

@@ -209,7 +209,7 @@
           </div>
           <form id="tahminForm" class="tahmin-form" autocomplete="off">
             <button type="button" id="silBtn" class="btn ikon" title="Son harfi sil">⌫</button>
-            <input id="tahmin" placeholder="Kelimeyi yaz, Enter'a bas…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" maxlength="100">
+            <input id="tahmin" aria-label="Kelime tahmini" placeholder="Kelimeyi yaz, Enter'a bas…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" maxlength="100">
             <button class="btn ana" type="submit">Gönder</button>
           </form>
         </div>
@@ -261,6 +261,7 @@
           <label>Müzik düzeyi <input type="range" id="muzikDuzey" min="0" max="1" step="0.05"></label>
           <label class="yatay gizli" id="titresimSatir"><span>Titreşim (son saniyeler)</span><input type="checkbox" id="titresimAcik"></label>
         </div>
+        <ul id="menuOyuncular" class="menu-oyuncular gizli" aria-label="Oyuncular"></ul>
         <button type="button" class="btn kural-ac">📖 Kurallar</button>
         <button id="menuLink" class="btn">🔗 Davet linkini kopyala</button>
         <button id="menuAtla" class="btn sahip-ozel">Seviyeyi bitir</button>
@@ -278,7 +279,7 @@
       <ul id="sohbetListe" class="sohbet-liste"></ul>
       <div id="tepkiler" class="tepkiler"></div>
       <form id="sohbetForm" class="sohbet-form" autocomplete="off">
-        <input id="sohbetGirdi" maxlength="200" placeholder="Mesaj yaz…" autocomplete="off" enterkeyhint="send">
+        <input id="sohbetGirdi" aria-label="Sohbet mesajı" maxlength="200" placeholder="Mesaj yaz…" autocomplete="off" enterkeyhint="send">
         <button class="btn kucuk ana" type="submit" title="Gönder">➤</button>
       </form>
     </div>

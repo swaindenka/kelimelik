@@ -242,7 +242,8 @@ function gorevUret(lv, dil) {
     const u = uzunluklar[Math.floor(Math.random() * uzunluklar.length)];
     adaylar.push({ tur: 'uzunluk', u, hedef: Math.min(4, Math.ceil(say[u] * 0.6)), metin: `${u} harfli kelime`, kisa: `${u} harfli` });
   }
-  const harfler = [...new Set(lv.harfler.filter((h) => !h.sahte).map((h) => h.ch))]
+  const gizli = lv.harfler.find((h) => h.gizli)?.ch; // görev metni gizli harfi ele vermesin
+  const harfler = [...new Set(lv.harfler.filter((h) => !h.sahte && h.ch !== gizli).map((h) => h.ch))]
     .map((ch) => ({ ch, n: lv.tahta.filter((s) => s.w.includes(ch)).length }))
     .filter((x) => x.n >= 4 && x.n <= lv.tahta.length * 0.7);
   if (harfler.length) {
@@ -358,7 +359,7 @@ function seviyeUret(seviye, zorlukAd = 'normal', turAd, dilKod = 'tr', secenek =
     sureCarpan: zorluk.sure * tur.sure * kalabalik.sure,
     kalabalik,
     kumsaati: !!tur.kumsaati,
-    // Buz, bu kadar kelime (tahta ya da bonus) bulununca çözülür
+    // Buz, bu kadar tahta kelimesi bulununca çözülür (bonus kelimeler saymaz)
     buzKalan: buz ? buzEsigi(buz.serbest, kalabalik.n) : 0,
     buzSerbest: buz ? buz.serbest : 0, // buz çözülmeden yazılabilen tahta kelimesi
     // Bomba: imha için gereken en kısa kelime; zincirleme bombada sıradaki taşın indeksi
@@ -369,7 +370,7 @@ function seviyeUret(seviye, zorlukAd = 'normal', turAd, dilKod = 'tr', secenek =
   // Puan hedefi: tahtadaki bütün kelimelerin toplam puanının belli bir oranı
   for (const s of tahta) s.puan = kelimePuani(lv, s.w) * (s.hazine ? HAZINE_CARPAN : 1);
   lv.puanMax = tahta.reduce((t, s) => t + s.puan, 0);
-  // Uzun kelimeler puanın büyük kısmını taşıdığından oran 0.75 ile yumuşatılır
+  // Uzun kelimeler puanın büyük kısmını taşıdığından oran PUAN_HEDEF_YUMUSATMA ile yumuşatılır
   // (kelime sayısı sistemindeki zorluğa yakın kalsın diye)
   const taban = lv.puanMax * ayar.oran * PUAN_HEDEF_YUMUSATMA;
   // Kalabalık dengesi hedefi artırır ama tam puanın %85'ini geçmez (taban hedefin altına da inmez)
